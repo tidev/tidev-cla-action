@@ -1,98 +1,59 @@
-import https from 'node:https';
-import { context, getOctokit } from '@actions/github';
 import * as core from '@actions/core';
+import { context, getOctokit } from '@actions/github';
+import { authorsOf, checkAuthors } from './lib.js';
 
-const ghToken = core.getInput('repo-token', { required: true });
-const gh = getOctokit(ghToken);
+/**
+ * Fails the job unless every author of the push or pull request has signed
+ * the TiDev CLA. The reasons go in the failure message, which the pull
+ * request's checks show, and in the job summary. See `lib.js`.
+ *
+ * Nothing is posted to the pull request itself: on a pull request from a
+ * fork, GITHUB_TOKEN is read-only, so a comment would fail for exactly the
+ * first-time contributors who need it.
+ */
 
-const cache = {
-	'dependabot[bot]': true,
-	'github-actions[bot]': true
-};
-
-const AI_AGENTS = new Set([
-	'claude',
-	'copilot'
-]);
-
-async function check(username) {
-	if (cache[username]) {
-		return cache[username];
+try {
+	const { eventName } = context;
+	if (eventName !== 'push' && eventName !== 'pull_request') {
+		throw new Error(`This action checks pull_request and push events, not "${eventName}".`);
 	}
 
-	const body = await new Promise((resolve, reject) => {
-		// checkToken
-		https.get(
-			`https://titaniumsdk.com/contribute/cla/check/${encodeURIComponent(username)}`,
-			res => {
-				let buf = '';
-				res.on('data', data => {
-					buf += data.toString();
-				});
-				res.on('end', () => {
-					if (res.statusCode === 200) {
-						resolve(buf);
-					} else {
-						reject(new Error(`Failed to check CLA: ${res.statusCode} ${res.statusMessage}`));
-					}
-				});
-				res.on('error', reject);
-			}
-		);
+	let commits = [];
+	if (eventName === 'pull_request') {
+		const gh = getOctokit(core.getInput('repo-token', { required: true }));
+		commits = await gh.paginate(gh.rest.pulls.listCommits, {
+			owner: context.repo.owner,
+			repo: context.repo.repo,
+			pull_number: context.payload.pull_request.number,
+			per_page: 100
+		});
+	}
+
+	const authors = authorsOf({
+		eventName,
+		actor: context.actor,
+		sha: context.sha,
+		commits,
+		prAuthor: context.payload.pull_request?.user?.login
 	});
-
-	const { signed } = JSON.parse(body);
-	cache[username] = signed;
-	return signed;
-}
-
-let valid = null;
-
-if (context.eventName === 'push') {
-	const login = context.actor;
-	if (await check(login.toLowerCase())) {
-		console.log(`User ${login} for commit ${context.sha} is authorized`);
-		if (valid === null) {
-			valid = true;
-		}
-	} else {
-		console.log(`User ${login} for commit ${context.sha} not authorized`);
-		valid = false;
+	if (!authors.length) {
+		throw new Error('Found no commits to check.');
 	}
 
-} else if (context.eventName === 'pull_request') {
-	const pr = await gh.rest.pulls.listCommits({
-		owner: context.repo.owner,
-		repo: context.repo.repo,
-		pull_number: context.payload.pull_request.number
-	});
-
-	for (const commitData of pr.data) {
-		const { author, commit, sha } = commitData;
-		let login = author?.login || commit?.author?.name;
-		if (login && AI_AGENTS.has(login.toLowerCase())) {
-			console.log(`AI agent login detected for ${sha}, falling back to PR author`);
-			login = context.payload.pull_request.user.login; // the human responsible
-		}
-
-		if (!login) {
-			console.log(`User login not found for commit ${sha}!`, commitData);
-			valid = false;
-		} else if (await check(login.toLowerCase())) {
-			console.log(`User ${login} for commit ${sha} is authorized`);
-			if (valid === null) {
-				valid = true;
-			}
-		} else {
-			console.log(`User ${login} for commit ${sha} not authorized`);
-			valid = false;
-		}
+	const { results, failure, summary } = await checkAuthors(authors);
+	for (const r of results) {
+		const who = r.linked ? r.login : `"${r.login}" (not linked to a GitHub account)`;
+		console.log(`${who}: ${r.status}${r.detail ? ` (${r.detail})` : ''}, commits ${r.shas.join(', ')}`);
 	}
 
-} else {
-	console.error(`Unsupported event "${context.eventName}"`);
-}
-
-if (!valid) {
-	process.exit(1);
+	try {
+		await core.summary.addRaw(summary).write();
+	} catch (err) {
+		core.warning(`Could not write the job summary: ${err.message}`);
+	}
+	if (failure) {
+		core.setFailed(failure);
+	}
+} catch (err) {
+	core.setFailed(err.message);
 }

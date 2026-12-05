@@ -1,11 +1,11 @@
 {
   "name": "tidev-cla-action",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Checks if a contributor has signed the CLA",
   "exports": "./index.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test"
   },
   "author": "TiDev, Inc. <tisdk@cb1inc.com>",
   "maintainers": [
